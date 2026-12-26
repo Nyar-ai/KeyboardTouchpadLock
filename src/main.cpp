@@ -1,7 +1,7 @@
 /*
  * KeyboardTouchpadLock — Windows 11 键盘 + 触摸板锁定小工具
  *
- * 键盘：WH_KEYBOARD_LL 吞物理键；Space+Esc 同时按下解锁（钩子内自跟踪）。
+ * 键盘：WH_KEYBOARD_LL 吞物理键；解锁用托盘或屏幕开关（已取消空格+Esc 组合解锁）。
  * 触摸板：锁定时关闭触摸板本身（先 Ctrl+Win+F24 系统开关，失败再 CM_Disable_DevNode）。
  *         锁定期间不安装 WH_MOUSE_LL，不用时间窗吞鼠标。
  * 外接鼠标：不碰；不锁屏、不用 BlockInput。
@@ -57,23 +57,25 @@ static const UINT ID_TRAY_UNLOCK = 1002;
 static const UINT ID_TRAY_EXIT = 1003;
 static const UINT ID_TRAY_LISTDEV = 1004;
 
-/* 设计尺寸：100% 缩放（96 DPI）下的逻辑像素 */
+/* 设计尺寸：100% 缩放（96 DPI）下的逻辑像素；与认可 SVG 一致 */
 static const int kBtnDesignW = 112;
 static const int kBtnDesignH = 48;
-static const int kBtnDesignKnobD = 36; /* 圆钮直径 */
-static const int kBtnDesignInset = 6;  /* 圆钮距胶囊内侧 */
-static const int kBtnDesignBorder = 2;
+static const int kBtnDesignKnobD = 42; /* 圆钮直径约 42，到轨道外沿约 3 */
+static const int kBtnDesignInset = 3;  /* 圆钮外沿到胶囊外沿 */
 static const int kBtnDesignDragThresh = 3;
-static const float kLockShapeRatio = 0.80f; /* 锁形状相对原设计的比例，闭合和打开都留在圆钮内 */
+static const float kBtnDesignXHalf = 3.7f; /* 叉半边（设计坐标） */
+static const float kBtnDesignXStroke = 1.6f;
+static const float kBtnDesignXHitHalf = kBtnDesignXHalf + kBtnDesignXStroke * 0.5f; /* 叉外接框半边：半边 3.7 + 线宽一半 0.8（圆头）= 4.5 */
 
 static const int kAnimMoveMs = 280;
-static const int kAnimHoldMs = 140; /* 右侧停住，打开锁可见 */
-static const int kAnimFadeMs = 180;
 static const UINT_PTR kAnimTimerId = 1;
 
-static const COLORREF kBtnFill = RGB(30, 41, 59);
-static const COLORREF kBtnOrange = RGB(251, 146, 60);
-static const COLORREF kBtnLockDark = RGB(15, 23, 42);
+/* 轨道：锁定红 / 解锁绿；圆钮与叉深色；锁白色；锁孔同圆钮 */
+static const COLORREF kTrackLocked = RGB(0xff, 0x49, 0x49);   /* #ff4949 */
+static const COLORREF kTrackOpen = RGB(0x13, 0xce, 0x66);     /* #13ce66 */
+static const COLORREF kKnobDark = RGB(0x1e, 0x29, 0x3b);      /* #1E293B */
+static const COLORREF kLockWhite = RGB(255, 255, 255);
+static const COLORREF kCloseX = RGB(0x1e, 0x29, 0x3b);
 
 #ifndef WM_DPICHANGED
 #define WM_DPICHANGED 0x02E0
@@ -158,22 +160,22 @@ static volatile bool g_locked = false;
 static HPOWERNOTIFY g_powerNotify = nullptr;
 static HANDLE g_watchdogProcess = nullptr;
 
-static volatile bool g_spaceDown = false;
-static volatile bool g_escDown = false;
-static volatile bool g_suppressSpaceUntilUp = false;
-static volatile bool g_suppressEscUntilUp = false;
-
 static bool g_btnDragging = false;
 static bool g_btnMoved = false;
 static POINT g_btnDragStart = {};
+/* 按下位置属于哪一块：圆钮=点开关，叉=点叉，其余=只当拖动 */
+enum class BtnPressZone { Other = 0, Knob = 1, CloseX = 2 };
+static BtnPressZone g_btnPressZone = BtnPressZone::Other;
 static RECT g_btnStartRect = {};
 static int g_btnX = -1;
 static int g_btnY = -1;
 
-enum class BtnAnimPhase { None = 0, Move = 1, Hold = 2, Fade = 3 };
+enum class BtnAnimPhase { None = 0, Move = 1 };
 static BtnAnimPhase g_animPhase = BtnAnimPhase::None;
 static DWORD g_animPhaseStart = 0;
 static bool g_animActive = false;
+static bool g_btnRestOpen = false; /* 解锁后停在打开状态，不淡出 */
+static bool g_btnRememberOpen = false; /* 叉藏起前是否为打开外观；再显示时恢复 */
 static UINT g_btnDpi = USER_DEFAULT_SCREEN_DPI;
 static HICON g_trayIcon = nullptr;
 static ULONG_PTR g_gdiplusToken = 0;
@@ -1044,10 +1046,6 @@ static int RunWatchdog(DWORD parentPid) {
 /* 键盘钩子                                                                    */
 /* -------------------------------------------------------------------------- */
 
-static void RequestUnlockFromHook() {
-  if (g_hwndMain) PostMessageW(g_hwndMain, WMAPP_UNLOCK, 0, 0);
-}
-
 static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam,
                                              LPARAM lParam) {
   if (nCode != HC_ACTION) {
@@ -1056,73 +1054,14 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam,
 
   const KBDLLHOOKSTRUCT* kb = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam);
   const bool injected = (kb->flags & LLKHF_INJECTED) != 0;
-  const bool isUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
-  const bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
-  const DWORD vk = kb->vkCode;
 
   if (injected) {
     return CallNextHookEx(g_kbHook, nCode, wParam, lParam);
   }
 
-  if (vk == VK_SPACE && g_suppressSpaceUntilUp) {
-    if (isDown) {
-      g_spaceDown = true;
-      return 1;
-    }
-    if (isUp) {
-      g_spaceDown = false;
-      g_suppressSpaceUntilUp = false;
-      return 1;
-    }
-  }
-  if (vk == VK_ESCAPE && g_suppressEscUntilUp) {
-    if (isDown) {
-      g_escDown = true;
-      return 1;
-    }
-    if (isUp) {
-      g_escDown = false;
-      g_suppressEscUntilUp = false;
-      return 1;
-    }
-  }
-
+  /* 锁定时吞掉全部物理键。已取消空格+Esc 组合解锁；解锁请用托盘或屏幕开关。 */
   if (g_locked) {
-    if (vk == VK_SPACE) {
-      if (isDown) {
-        g_spaceDown = true;
-        if (g_escDown) {
-          g_suppressSpaceUntilUp = true;
-          g_suppressEscUntilUp = true;
-          RequestUnlockFromHook();
-        }
-      } else if (isUp) {
-        g_spaceDown = false;
-      }
-      return 1;
-    }
-    if (vk == VK_ESCAPE) {
-      if (isDown) {
-        g_escDown = true;
-        if (g_spaceDown) {
-          g_suppressSpaceUntilUp = true;
-          g_suppressEscUntilUp = true;
-          RequestUnlockFromHook();
-        }
-      } else if (isUp) {
-        g_escDown = false;
-      }
-      return 1;
-    }
     return 1;
-  }
-
-  if (vk == VK_SPACE) {
-    if (isDown) g_spaceDown = true;
-    else if (isUp) g_spaceDown = false;
-  } else if (vk == VK_ESCAPE) {
-    if (isDown) g_escDown = true;
-    else if (isUp) g_escDown = false;
   }
 
   return CallNextHookEx(g_kbHook, nCode, wParam, lParam);
@@ -1156,9 +1095,10 @@ static Gdiplus::Color ColorFromRgb(COLORREF c, BYTE a = 255) {
   return Gdiplus::Color(a, GetRValue(c), GetGValue(c), GetBValue(c));
 }
 
+
 /*
- * 锁：锁身不动；锁梁绕左侧铰点转开并略微抬起。
- * openAmount 0=闭合，1=完全打开。跟随滑动连续变化，不用交叉淡化。
+ * 样式 3 锁（认可 SVG）：锁梁始终竖直；打开时上抬并截短两端，不旋转、不画插入段。
+ * openAmount 0=闭合，1=完全打开。几何取自 trim_s3_locked / gap_s3_open。
  */
 static void DrawPadlockIcon(Gdiplus::Graphics& g, float cx, float cy, float dpiScale,
                             const Gdiplus::Color& color, float openAmount) {
@@ -1166,45 +1106,37 @@ static void DrawPadlockIcon(Gdiplus::Graphics& g, float cx, float cy, float dpiS
   if (openAmount < 0.f) openAmount = 0.f;
   if (openAmount > 1.f) openAmount = 1.f;
 
-  /* 形状坐标只随屏幕缩放一次，再整体缩到 kLockShapeRatio；锁梁笔画只随屏幕缩放一次，不随形状缩小变细。 */
-  const float shape = kLockShapeRatio * dpiScale;
-  Pen pen(color, 2.2f * dpiScale);
+  const float s = dpiScale;
+  Pen pen(color, 1.90f * s);
   pen.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
   pen.SetLineJoin(LineJoinRound);
   SolidBrush br(color);
 
-  /* 闭合时锁梁两端落在锁身上。打开时绕左侧铰点转开并略微抬起，左侧仍连着锁身。 */
-  const float leg = 5.4f * shape;
-  const float bodyTop = cy - 1.2f * shape;
-  const float leftX = cx - leg;
-  const float rightX = cx + leg;
-  const float legBottom = bodyTop + 1.8f * shape;
-  const float arcCy = bodyTop - 6.2f * shape;
-  const float hingeX = leftX;
-  const float hingeY = bodyTop;
-  const float lift = openAmount * 2.2f * shape;
-  const float angle = -openAmount * 24.f; /* 右侧转开并抬起，缺口留在锁身右侧 */
+  /* 相对圆钮中心的设计坐标（已含 SVG 里的 translate） */
+  const float leftX = cx - 3.538f * s;
+  const float rightX = cx + 3.538f * s;
+  const float arcCy0 = cy - 3.270f * s;
+  const float arcCy1 = cy - 6.270f * s;
+  const float legBot0 = cy + 1.480f * s;
+  const float legBot1 = cy - 3.910f * s;
+  const float arcCy = arcCy0 + (arcCy1 - arcCy0) * openAmount;
+  const float legBottom = legBot0 + (legBot1 - legBot0) * openAmount;
+  const float arcR = 3.538f * s;
 
-  {
-    GraphicsState st = g.Save();
-    g.TranslateTransform(hingeX, hingeY - lift);
-    g.RotateTransform(angle);
-    g.TranslateTransform(-hingeX, -hingeY);
-    GraphicsPath shackle;
-    shackle.StartFigure();
-    shackle.AddLine(leftX, legBottom, leftX, arcCy);
-    RectF arc(cx - leg, arcCy - leg, leg * 2.f, leg * 2.f);
-    /* 从左侧经顶部到右侧。屏幕坐标下 180° 顺时针扫过 270°（上方）。 */
-    shackle.AddArc(arc, 180.f, 180.f);
-    shackle.AddLine(rightX, arcCy, rightX, legBottom);
-    g.DrawPath(&pen, &shackle);
-    g.Restore(st);
-  }
+  GraphicsPath shackle;
+  shackle.StartFigure();
+  shackle.AddLine(leftX, legBottom, leftX, arcCy);
+  RectF arc(cx - arcR, arcCy - arcR, arcR * 2.f, arcR * 2.f);
+  shackle.AddArc(arc, 180.f, 180.f);
+  shackle.AddLine(rightX, arcCy, rightX, legBottom);
+  g.DrawPath(&pen, &shackle);
 
-  const float bodyW = 16.5f * shape;
-  const float bodyH = 12.0f * shape;
+  /* 锁身按认可 SVG（translate(0 1)）：顶 23.04+1=24.04，底 32.64+1=33.64，相对圆钮中心 +0.04，高 9.6 */
+  const float bodyTop = cy + 0.04f * s;
+  const float bodyW = 13.2f * s;
+  const float bodyH = 9.6f * s;
   const float bodyX = cx - bodyW * 0.5f;
-  const float rad = 2.2f * shape;
+  const float rad = 1.76f * s;
   GraphicsPath body;
   body.AddArc(bodyX, bodyTop, rad * 2.f, rad * 2.f, 180.f, 90.f);
   body.AddArc(bodyX + bodyW - rad * 2.f, bodyTop, rad * 2.f, rad * 2.f, 270.f, 90.f);
@@ -1213,67 +1145,112 @@ static void DrawPadlockIcon(Gdiplus::Graphics& g, float cx, float cy, float dpiS
   body.CloseFigure();
   g.FillPath(&br, &body);
 
-  SolidBrush hole(Color(255, 30, 41, 59));
-  const float holeCy = bodyTop + 3.4f * shape;
-  g.FillEllipse(&hole, cx - 1.7f * shape, holeCy, 3.4f * shape, 3.4f * shape);
-  g.FillRectangle(&hole, cx - 0.9f * shape, holeCy + 2.2f * shape, 1.8f * shape,
-                  3.6f * shape);
+  /* 锁孔与圆钮同色 */
+  SolidBrush hole(ColorFromRgb(kKnobDark));
+  const float holeR = 1.36f * s;
+  const float holeCy = cy + 4.12f * s;
+  g.FillEllipse(&hole, cx - holeR, holeCy - holeR, holeR * 2.f, holeR * 2.f);
+  g.FillRectangle(&hole, cx - 0.72f * s, cy + 4.52f * s, 1.44f * s, 2.88f * s);
 }
 
-static void GetAnimVisual(float* circleCxNorm, float* fadeAlpha, float* openAmount) {
-  /* circleCxNorm：相对设计宽度的圆心 x（未乘 DPI） */
+/* 滑动进度 u∈[0,1]：圆钮与叉位置、轨道色、锁打开量、叉透明度 */
+static void GetSwitchVisual(float* circleCxNorm, float* openAmount, float* slideU,
+                            float* closeXAlpha) {
   const float r = (float)kBtnDesignKnobD * 0.5f;
-  const float startCx = (float)kBtnDesignInset + r;
-  const float endCx = (float)kBtnDesignW - (float)kBtnDesignInset - r;
+  const float startCx = (float)kBtnDesignInset + r; /* 24 */
+  const float endCx = (float)kBtnDesignW - (float)kBtnDesignInset - r; /* 88 */
   *circleCxNorm = startCx;
-  *fadeAlpha = 1.f;
   *openAmount = 0.f;
+  *slideU = 0.f;
+  *closeXAlpha = 1.f;
+
+  if (g_btnRestOpen) {
+    *circleCxNorm = endCx;
+    *openAmount = 1.f;
+    *slideU = 1.f;
+    *closeXAlpha = 1.f;
+    return;
+  }
 
   if (!g_animActive || g_animPhase == BtnAnimPhase::None) return;
 
   DWORD now = GetTickCount();
   DWORD elapsed = now - g_animPhaseStart;
-
-  if (g_animPhase == BtnAnimPhase::Move) {
-    float t = AnimEaseInOut((float)elapsed / (float)kAnimMoveMs);
-    *circleCxNorm = startCx + (endCx - startCx) * t;
-    *openAmount = t; /* 滑动过程中锁梁连续打开，到达右侧完全打开 */
-  } else if (g_animPhase == BtnAnimPhase::Hold) {
-    *circleCxNorm = endCx;
-    *openAmount = 1.f;
-  } else if (g_animPhase == BtnAnimPhase::Fade) {
-    *circleCxNorm = endCx;
-    *openAmount = 1.f;
-    float t = (float)elapsed / (float)kAnimFadeMs;
-    if (t < 0.f) t = 0.f;
-    if (t > 1.f) t = 1.f;
-    *fadeAlpha = 1.f - t;
-  }
+  float raw = (float)elapsed / (float)kAnimMoveMs;
+  if (raw < 0.f) raw = 0.f;
+  if (raw > 1.f) raw = 1.f;
+  float t = AnimEaseInOut(raw);
+  *slideU = t;
+  *circleCxNorm = startCx + (endCx - startCx) * t;
+  *openAmount = t;
+  /* opacity = 1 − 0.6×sin²(πu) */
+  const float pi = 3.14159265f;
+  float s = sinf(pi * t);
+  *closeXAlpha = 1.f - 0.6f * (s * s);
 }
 
-/* PARGB 位图已是预乘；淡出只按比例缩小各通道，避免二次预乘 */
-static void ApplyFadeToPremultiplied(Gdiplus::Bitmap* bmp, float fadeAlpha) {
+static void DrawCloseX(Gdiplus::Graphics& g, float cx, float cy, float dpiScale,
+                       float alpha) {
   using namespace Gdiplus;
-  if (fadeAlpha >= 0.999f) return;
-  if (fadeAlpha < 0.f) fadeAlpha = 0.f;
-  Rect rc(0, 0, (INT)bmp->GetWidth(), (INT)bmp->GetHeight());
-  BitmapData data;
-  if (bmp->LockBits(&rc, ImageLockModeRead | ImageLockModeWrite,
-                    PixelFormat32bppPARGB, &data) != Ok)
-    return;
-  BYTE* row = (BYTE*)data.Scan0;
-  for (int y = 0; y < rc.Height; ++y) {
-    BYTE* p = row;
-    for (int x = 0; x < rc.Width; ++x) {
-      p[0] = (BYTE)((float)p[0] * fadeAlpha + 0.5f);
-      p[1] = (BYTE)((float)p[1] * fadeAlpha + 0.5f);
-      p[2] = (BYTE)((float)p[2] * fadeAlpha + 0.5f);
-      p[3] = (BYTE)((float)p[3] * fadeAlpha + 0.5f);
-      p += 4;
-    }
-    row += data.Stride;
-  }
-  bmp->UnlockBits(&data);
+  if (alpha <= 0.01f) return;
+  if (alpha > 1.f) alpha = 1.f;
+  BYTE a = (BYTE)(alpha * 255.f + 0.5f);
+  Pen pen(ColorFromRgb(kCloseX, a), kBtnDesignXStroke * dpiScale);
+  pen.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
+  const float h = kBtnDesignXHalf * dpiScale;
+  g.DrawLine(&pen, cx - h, cy - h, cx + h, cy + h);
+  g.DrawLine(&pen, cx - h, cy + h, cx + h, cy - h);
+}
+
+static Gdiplus::Color LerpTrackColor(float u, BYTE a = 255) {
+  if (u < 0.f) u = 0.f;
+  if (u > 1.f) u = 1.f;
+  int r = (int)(GetRValue(kTrackLocked) +
+                (GetRValue(kTrackOpen) - GetRValue(kTrackLocked)) * u + 0.5f);
+  int g = (int)(GetGValue(kTrackLocked) +
+                (GetGValue(kTrackOpen) - GetGValue(kTrackLocked)) * u + 0.5f);
+  int b = (int)(GetBValue(kTrackLocked) +
+                (GetBValue(kTrackOpen) - GetBValue(kTrackLocked)) * u + 0.5f);
+  return Gdiplus::Color(a, (BYTE)r, (BYTE)g, (BYTE)b);
+}
+
+/* 按给定视觉状态画一帧到位图（供屏幕呈现与 --dump-frames） */
+static void RenderSwitchFrame(Gdiplus::Bitmap* bmp, float circleCxNorm, float openAmount,
+                              float slideU, float closeXAlpha, float dpiScale) {
+  using namespace Gdiplus;
+  const int pxW = (int)bmp->GetWidth();
+  const int pxH = (int)bmp->GetHeight();
+  Graphics g(bmp);
+  g.SetSmoothingMode(SmoothingModeAntiAlias);
+  g.SetPixelOffsetMode(PixelOffsetModeHalf);
+  g.Clear(Color(0, 0, 0, 0));
+
+  GraphicsPath capsule;
+  RectF caps(0.f, 0.f, (REAL)pxW, (REAL)pxH);
+  REAL rr = caps.Height / 2.f;
+  capsule.AddArc(caps.X, caps.Y, rr * 2.f, rr * 2.f, 90.f, 180.f);
+  capsule.AddArc(caps.GetRight() - rr * 2.f, caps.Y, rr * 2.f, rr * 2.f, 270.f, 180.f);
+  capsule.CloseFigure();
+
+  SolidBrush fill(LerpTrackColor(slideU));
+  g.FillPath(&fill, &capsule);
+
+  const float circleCx = circleCxNorm * dpiScale;
+  const float circleCy = (REAL)pxH * 0.5f;
+  const float circleR = ((float)kBtnDesignKnobD * 0.5f) * dpiScale;
+  /* 叉与圆钮反向：锁定叉在右(88)，打开叉在左(24) */
+  const float startCx = (float)kBtnDesignInset + (float)kBtnDesignKnobD * 0.5f;
+  const float endCx = (float)kBtnDesignW - (float)kBtnDesignInset - (float)kBtnDesignKnobD * 0.5f;
+  const float xCxNorm = endCx - (circleCxNorm - startCx);
+  const float xCx = xCxNorm * dpiScale;
+
+  /* 绘制顺序：轨道 → 叉 → 圆钮和锁（重叠时圆钮盖住叉；叉无浅灰描边） */
+  DrawCloseX(g, xCx, circleCy, dpiScale, closeXAlpha);
+
+  SolidBrush circleBr(ColorFromRgb(kKnobDark));
+  g.FillEllipse(&circleBr, circleCx - circleR, circleCy - circleR, circleR * 2.f,
+                circleR * 2.f);
+  DrawPadlockIcon(g, circleCx, circleCy, dpiScale, ColorFromRgb(kLockWhite), openAmount);
 }
 
 static bool PresentUnlockButton() {
@@ -1287,40 +1264,11 @@ static bool PresentUnlockButton() {
   int pxW = 0, pxH = 0;
   GetBtnPixelSize(dpi, &pxW, &pxH);
 
-  float circleCxNorm = 0.f, fadeAlpha = 1.f, openAmount = 0.f;
-  GetAnimVisual(&circleCxNorm, &fadeAlpha, &openAmount);
-  const float circleCx = circleCxNorm * s;
-  const float circleR = ((float)kBtnDesignKnobD * 0.5f) * s;
+  float circleCxNorm = 0.f, openAmount = 0.f, slideU = 0.f, closeXAlpha = 1.f;
+  GetSwitchVisual(&circleCxNorm, &openAmount, &slideU, &closeXAlpha);
 
   Bitmap bmp(pxW, pxH, PixelFormat32bppPARGB);
-  Graphics g(&bmp);
-  g.SetSmoothingMode(SmoothingModeAntiAlias);
-  g.SetPixelOffsetMode(PixelOffsetModeHalf);
-  g.Clear(Color(0, 0, 0, 0));
-
-  GraphicsPath capsule;
-  const float border = (float)kBtnDesignBorder * s;
-  RectF caps(border * 0.75f, border * 0.75f, (REAL)pxW - border * 1.5f,
-             (REAL)pxH - border * 1.5f);
-  REAL rr = caps.Height / 2.f;
-  capsule.AddArc(caps.X, caps.Y, rr * 2.f, rr * 2.f, 90.f, 180.f);
-  capsule.AddArc(caps.GetRight() - rr * 2.f, caps.Y, rr * 2.f, rr * 2.f, 270.f, 180.f);
-  capsule.CloseFigure();
-
-  SolidBrush fill(ColorFromRgb(kBtnFill));
-  g.FillPath(&fill, &capsule);
-  Pen borderPen(ColorFromRgb(kBtnOrange), border);
-  g.DrawPath(&borderPen, &capsule);
-
-  /* 橙色圆钮（不变绿）+ 锁（无文字、无小黑点） */
-  SolidBrush circleBr(ColorFromRgb(kBtnOrange));
-  g.FillEllipse(&circleBr, circleCx - circleR, (REAL)pxH * 0.5f - circleR,
-                circleR * 2.f, circleR * 2.f);
-  /* 锁与圆钮按同一个比例 s 随屏幕缩放（不再乘 circleR/18，避免按 s 的平方放大） */
-  DrawPadlockIcon(g, circleCx, (REAL)pxH * 0.5f, s,
-                  ColorFromRgb(kBtnLockDark), openAmount);
-
-  ApplyFadeToPremultiplied(&bmp, fadeAlpha);
+  RenderSwitchFrame(&bmp, circleCxNorm, openAmount, slideU, closeXAlpha, s);
 
   HBITMAP hbmp = nullptr;
   if (bmp.GetHBITMAP(Color(0, 0, 0, 0), &hbmp) != Ok || !hbmp) return false;
@@ -1339,11 +1287,11 @@ static bool PresentUnlockButton() {
 
   BLENDFUNCTION blend = {};
   blend.BlendOp = AC_SRC_OVER;
-  blend.SourceConstantAlpha = 255; /* 淡出只改逐像素 alpha，不用整体透明度接口 */
+  blend.SourceConstantAlpha = 255;
   blend.AlphaFormat = AC_SRC_ALPHA;
 
   BOOL ok = UpdateLayeredWindow(g_hwndBtn, screen, &ptDst, &sizeWin, mem, &ptSrc, 0,
-                               &blend, ULW_ALPHA);
+                                &blend, ULW_ALPHA);
 
   SelectObject(mem, old);
   DeleteDC(mem);
@@ -1360,13 +1308,12 @@ static void AdvanceUnlockAnimation() {
   DWORD elapsed = now - g_animPhaseStart;
 
   if (g_animPhase == BtnAnimPhase::Move && elapsed >= (DWORD)kAnimMoveMs) {
-    g_animPhase = BtnAnimPhase::Hold;
-    g_animPhaseStart = now;
-  } else if (g_animPhase == BtnAnimPhase::Hold && elapsed >= (DWORD)kAnimHoldMs) {
-    g_animPhase = BtnAnimPhase::Fade;
-    g_animPhaseStart = now;
-  } else if (g_animPhase == BtnAnimPhase::Fade && elapsed >= (DWORD)kAnimFadeMs) {
-    StopUnlockAnimation(true);
+    /* 停在打开状态，不淡出 */
+    if (g_hwndBtn && IsWindow(g_hwndBtn)) KillTimer(g_hwndBtn, kAnimTimerId);
+    g_animActive = false;
+    g_animPhase = BtnAnimPhase::None;
+    g_btnRestOpen = true;
+    PresentUnlockButton();
     return;
   }
   PresentUnlockButton();
@@ -1374,6 +1321,7 @@ static void AdvanceUnlockAnimation() {
 
 static void StartUnlockAnimation() {
   if (!g_hwndBtn || !IsWindow(g_hwndBtn)) return;
+  g_btnRestOpen = false;
   g_animActive = true;
   g_animPhase = BtnAnimPhase::Move;
   g_animPhaseStart = GetTickCount();
@@ -1388,9 +1336,54 @@ static void StopUnlockAnimation(bool destroyButton) {
   g_animActive = false;
   g_animPhase = BtnAnimPhase::None;
   if (destroyButton) {
+    g_btnRestOpen = false;
     if (g_hwndBtn && IsWindow(g_hwndBtn)) DestroyWindow(g_hwndBtn);
     g_hwndBtn = nullptr;
   }
+}
+
+static void SnapButtonToOpenRest() {
+  if (!g_hwndBtn || !IsWindow(g_hwndBtn)) return;
+  if (g_animActive) {
+    KillTimer(g_hwndBtn, kAnimTimerId);
+    g_animActive = false;
+    g_animPhase = BtnAnimPhase::None;
+  }
+  g_btnRestOpen = true;
+  PresentUnlockButton();
+}
+
+static void HideSwitchOnly() {
+  /* 点叉：只藏起开关和叉，不改锁定/解锁状态；记住藏起前外观 */
+  g_btnRememberOpen = g_btnRestOpen || g_animActive;
+  StopUnlockAnimation(true);
+}
+
+/* 判断屏幕坐标落在圆钮、叉还是其余区域（设计坐标，圆钮优先于叉） */
+static BtnPressZone HitTestSwitchZone(HWND hwnd, POINT screenPt) {
+  RECT wr = {};
+  GetWindowRect(hwnd, &wr);
+  float s = DpiScaleFactor(g_btnDpi ? g_btnDpi : USER_DEFAULT_SCREEN_DPI);
+  float localX = (float)(screenPt.x - wr.left) / s;
+  float localY = (float)(screenPt.y - wr.top) / s;
+  float circleCxNorm = 0.f, openAmount = 0.f, slideU = 0.f, closeXAlpha = 1.f;
+  GetSwitchVisual(&circleCxNorm, &openAmount, &slideU, &closeXAlpha);
+  const float startCx = (float)kBtnDesignInset + (float)kBtnDesignKnobD * 0.5f;
+  const float endCx = (float)kBtnDesignW - (float)kBtnDesignInset -
+                      (float)kBtnDesignKnobD * 0.5f;
+  const float cy = (float)kBtnDesignH * 0.5f;
+  const float knobR = (float)kBtnDesignKnobD * 0.5f;
+  float kx = localX - circleCxNorm;
+  float ky = localY - cy;
+  if (kx * kx + ky * ky <= knobR * knobR) return BtnPressZone::Knob;
+  float xCx = endCx - (circleCxNorm - startCx);
+  float dx = localX - xCx;
+  float dy = localY - cy;
+  /* 叉：按画出来的叉的外接框判断，框外算拖动 */
+  if (dx <= kBtnDesignXHitHalf && dx >= -kBtnDesignXHitHalf &&
+      dy <= kBtnDesignXHitHalf && dy >= -kBtnDesignXHitHalf)
+    return BtnPressZone::CloseX;
+  return BtnPressZone::Other;
 }
 
 static LRESULT CALLBACK UnlockBtnProc(HWND hwnd, UINT msg, WPARAM wParam,
@@ -1430,6 +1423,7 @@ static LRESULT CALLBACK UnlockBtnProc(HWND hwnd, UINT msg, WPARAM wParam,
       g_btnDragging = true;
       g_btnMoved = false;
       GetCursorPos(&g_btnDragStart);
+      g_btnPressZone = HitTestSwitchZone(hwnd, g_btnDragStart);
       GetWindowRect(hwnd, &g_btnStartRect);
       return 0;
     case WM_MOUSEMOVE:
@@ -1452,12 +1446,20 @@ static LRESULT CALLBACK UnlockBtnProc(HWND hwnd, UINT msg, WPARAM wParam,
       }
       return 0;
     case WM_LBUTTONUP:
-      if (g_animActive) return 0;
+      if (g_animActive) return 0; /* 滑动中叉与开关都不可点 */
       if (g_btnDragging) {
         ReleaseCapture();
         g_btnDragging = false;
-        if (g_btnMoved) SaveBtnPos();
-        else PostMessageW(g_hwndMain, WMAPP_UNLOCK, 1, 0); /* wParam=1：点开关，播动画 */
+        if (g_btnMoved) {
+          SaveBtnPos();
+        } else if (g_btnPressZone == BtnPressZone::CloseX) {
+          /* 点叉：只藏起开关和叉 */
+          HideSwitchOnly();
+        } else if (g_btnPressZone == BtnPressZone::Knob) {
+          /* 点圆钮：按原来的点击处理 */
+          PostMessageW(g_hwndMain, WMAPP_UNLOCK, 1, 0);
+        }
+        /* 圆钮和叉以外：只当拖动，没移动也不触发开关或叉 */
       }
       return 0;
     case WM_NCHITTEST:
@@ -1490,9 +1492,27 @@ static UINT ResolveBtnDpiForShow(int x, int y) {
   return GetDpiForPoint(pt);
 }
 
+static void ApplyShowVisualFromMemory() {
+  /* 锁定中显示闭合；未锁定且藏起前是打开则恢复打开；否则闭合 */
+  if (g_locked) {
+    g_btnRestOpen = false;
+    g_btnRememberOpen = false;
+    PresentUnlockButton();
+  } else if (g_btnRememberOpen) {
+    SnapButtonToOpenRest();
+  } else {
+    g_btnRestOpen = false;
+    PresentUnlockButton();
+  }
+}
+
 static void ShowUnlockButton() {
-  /* 动画未结束又锁定：先结束旧动画再显示锁定外观 */
-  if (g_animActive) StopUnlockAnimation(true);
+  /* 结束动画后显示；外观按锁定状态与叉藏起前记忆 */
+  if (g_hwndBtn && IsWindow(g_hwndBtn) && g_animActive) {
+    KillTimer(g_hwndBtn, kAnimTimerId);
+  }
+  g_animActive = false;
+  g_animPhase = BtnAnimPhase::None;
 
   if (g_hwndBtn && IsWindow(g_hwndBtn)) {
     UINT dpi = GetDpiForHwnd(g_hwndBtn);
@@ -1505,7 +1525,7 @@ static void ShowUnlockButton() {
     ClampBtnToWorkArea(x, y, w, h);
     ShowWindow(g_hwndBtn, SW_SHOWNOACTIVATE);
     SetWindowPos(g_hwndBtn, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
-    PresentUnlockButton();
+    ApplyShowVisualFromMemory();
     return;
   }
   int x = g_btnX, y = g_btnY;
@@ -1526,7 +1546,7 @@ static void ShowUnlockButton() {
       L"KTLockSwitch", WS_POPUP, x, y, w, h, nullptr, nullptr, g_hInst, nullptr);
   if (g_hwndBtn) {
     ShowWindow(g_hwndBtn, SW_SHOWNOACTIVATE);
-    PresentUnlockButton();
+    ApplyShowVisualFromMemory();
   }
 }
 
@@ -1546,16 +1566,22 @@ static bool UndoSysIfWeTurnedOff() {
   return TryEnableTouchpadSys();
 }
 
-static void DoUnlock(bool animateFromButton = false) {
+static void DoUnlock(bool animateFromButton = false, bool forceHideButton = false) {
   /* 恢复失败：界面回到未锁定，但标记保留，下次启动再试自愈 */
   RestoreTouchpadSession();
   g_locked = false;
   UpdateTrayTip();
-  /* 只有点按钮解锁才播动画；Space+Esc / 托盘 / 睡眠 / 退出立刻消失 */
-  if (animateFromButton && g_hwndBtn && IsWindow(g_hwndBtn) && !g_animActive) {
-    StartUnlockAnimation();
-  } else {
+  if (forceHideButton) {
     HideUnlockButton();
+    return;
+  }
+  /* 点开关：播滑动并停在打开。托盘解锁：若开关正在显示也留在打开。只用叉藏起。已取消空格+Esc。 */
+  if (g_hwndBtn && IsWindow(g_hwndBtn)) {
+    if (animateFromButton && !g_animActive && !g_btnRestOpen) {
+      StartUnlockAnimation();
+    } else if (!g_btnRestOpen) {
+      SnapButtonToOpenRest();
+    }
   }
 }
 
@@ -1564,9 +1590,6 @@ static const wchar_t kKeepMarkerNote[] =
 
 static bool DoLock() {
   if (g_locked) return true;
-
-  g_spaceDown = false;
-  g_escDown = false;
 
   if (!g_kbHook && !InstallKeyboardHook()) {
     MessageBoxW(nullptr, L"无法安装键盘钩子。", kAppName, MB_ICONERROR);
@@ -1946,12 +1969,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam,
 
     case WM_POWERBROADCAST:
       if (wParam == PBT_APMSUSPEND) {
-        DoUnlock();
+        DoUnlock(false, true);
         return TRUE;
       }
       if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND ||
           wParam == PBT_APMRESUMECRITICAL) {
-        DoUnlock();
+        DoUnlock(false, true);
         return TRUE;
       }
       return TRUE;
@@ -1972,7 +1995,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam,
       return 0;
 
     case WM_CLOSE:
-      DoUnlock();
+      DoUnlock(false, true);
       RemoveKeyboardHook();
       UnregisterPowerNotifications();
       RemoveTrayIcon();
@@ -1996,6 +2019,79 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam,
 /* -------------------------------------------------------------------------- */
 /* 入口                                                                        */
 /* -------------------------------------------------------------------------- */
+
+
+/* -------------------------------------------------------------------------- */
+/* --dump-frames：用程序自己的绘制写出闭合/中间/打开 PNG（不启钩子、不抢互斥）   */
+/* -------------------------------------------------------------------------- */
+
+static bool GetPngEncoderClsid(CLSID* clsid) {
+  UINT num = 0, size = 0;
+  Gdiplus::GetImageEncodersSize(&num, &size);
+  if (size == 0) return false;
+  std::vector<BYTE> buf(size);
+  auto* info = reinterpret_cast<Gdiplus::ImageCodecInfo*>(buf.data());
+  if (Gdiplus::GetImageEncoders(num, size, info) != Gdiplus::Ok) return false;
+  for (UINT i = 0; i < num; ++i) {
+    if (wcscmp(info[i].MimeType, L"image/png") == 0) {
+      *clsid = info[i].Clsid;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool SaveBitmapPng(Gdiplus::Bitmap* bmp, const wchar_t* path) {
+  CLSID clsid;
+  if (!GetPngEncoderClsid(&clsid)) return false;
+  return bmp->Save(path, &clsid, nullptr) == Gdiplus::Ok;
+}
+
+static void DumpFrameAt(const wchar_t* outDir, const wchar_t* stem, float u, int scale) {
+  using namespace Gdiplus;
+  const float dpiScale = (float)scale;
+  const int pxW = kBtnDesignW * scale;
+  const int pxH = kBtnDesignH * scale;
+  const float r = (float)kBtnDesignKnobD * 0.5f;
+  const float startCx = (float)kBtnDesignInset + r;
+  const float endCx = (float)kBtnDesignW - (float)kBtnDesignInset - r;
+  float t = u;
+  if (t < 0.f) t = 0.f;
+  if (t > 1.f) t = 1.f;
+  /* dump 用线性进度，便于看中间重叠 */
+  float circleCxNorm = startCx + (endCx - startCx) * t;
+  float openAmount = t;
+  float slideU = t;
+  const float pi = 3.14159265f;
+  float sn = sinf(pi * t);
+  float closeXAlpha = 1.f - 0.6f * (sn * sn);
+
+  Bitmap bmp(pxW, pxH, PixelFormat32bppPARGB);
+  RenderSwitchFrame(&bmp, circleCxNorm, openAmount, slideU, closeXAlpha, dpiScale);
+
+  /* MinGW 的 swprintf 把 %s 当窄字符串，路径会被截成 "C"，改为直接拼接 */
+  std::wstring outPath = std::wstring(outDir) + L"\\" + stem + L"_" +
+                        std::to_wstring(scale) + L"x.png";
+  SaveBitmapPng(&bmp, outPath.c_str());
+}
+
+static int RunDumpFrames(const wchar_t* outDir) {
+  CreateDirectoryW(outDir, nullptr);
+  struct Item { const wchar_t* stem; float u; };
+  const Item items[] = {
+      {L"locked", 0.f},
+      {L"mid", 0.5f},
+      {L"open", 1.f},
+  };
+  for (const auto& it : items) {
+    DumpFrameAt(outDir, it.stem, it.u, 1);
+    DumpFrameAt(outDir, it.stem, it.u, 4);
+  }
+  /* 打开态再写一份 rest，确认无淡出通道（alpha 恒为满） */
+  DumpFrameAt(outDir, L"open_rest", 1.f, 1);
+  DumpFrameAt(outDir, L"open_rest", 1.f, 4);
+  return 0;
+}
 
 static bool RegisterClasses() {
   WNDCLASSEXW wc = {};
@@ -2030,6 +2126,18 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     LocalFree(argv);
     /* 看门狗不画按钮，不依赖 GDI+，避免绘图库初始化失败挡住恢复 */
     return RunWatchdog(pid);
+  }
+
+  /* --dump-frames <dir>：只导出程序自绘 PNG，不占互斥、不装钩子 */
+  if (argv && argc >= 3 && wcscmp(argv[1], L"--dump-frames") == 0) {
+    std::wstring outDir = argv[2];
+    LocalFree(argv);
+    Gdiplus::GdiplusStartupInput gdipInput;
+    if (Gdiplus::GdiplusStartup(&g_gdiplusToken, &gdipInput, nullptr) != Gdiplus::Ok)
+      return 2;
+    int rc = RunDumpFrames(outDir.c_str());
+    Gdiplus::GdiplusShutdown(g_gdiplusToken);
+    return rc;
   }
   if (argv) LocalFree(argv);
 
@@ -2108,3 +2216,11 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
   Gdiplus::GdiplusShutdown(g_gdiplusToken);
   return (int)msg.wParam;
 }
+
+#if defined(__GNUC__) && !defined(__MINGW64_VERSION_MAJOR)
+/* 旧版 MinGW.org 无 -municode：用 WinMain 转调 wWinMain */
+extern "C" int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nShow) {
+  return wWinMain(hInstance, nullptr, GetCommandLineW(), nShow);
+}
+#endif
+
