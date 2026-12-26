@@ -174,6 +174,7 @@ enum class BtnAnimPhase { None = 0, Move = 1 };
 static BtnAnimPhase g_animPhase = BtnAnimPhase::None;
 static DWORD g_animPhaseStart = 0;
 static bool g_animActive = false;
+static bool g_animToLock = false; /* 圆钮重新锁定后的滑回：进度从打开退回锁定 */
 static bool g_btnRestOpen = false; /* 解锁后停在打开状态，不淡出 */
 static bool g_btnRememberOpen = false; /* 叉藏起前是否为打开外观；再显示时恢复 */
 static UINT g_btnDpi = USER_DEFAULT_SCREEN_DPI;
@@ -1180,6 +1181,7 @@ static void GetSwitchVisual(float* circleCxNorm, float* openAmount, float* slide
   if (raw < 0.f) raw = 0.f;
   if (raw > 1.f) raw = 1.f;
   float t = AnimEaseInOut(raw);
+  if (g_animToLock) t = 1.f - t; /* 滑回：同一快慢，进度从 1 退回 0 */
   *slideU = t;
   *circleCxNorm = startCx + (endCx - startCx) * t;
   *openAmount = t;
@@ -1301,6 +1303,7 @@ static bool PresentUnlockButton() {
 }
 
 static void StopUnlockAnimation(bool destroyButton);
+static void StartRelockAnimation();
 
 static void AdvanceUnlockAnimation() {
   if (!g_animActive) return;
@@ -1312,7 +1315,13 @@ static void AdvanceUnlockAnimation() {
     if (g_hwndBtn && IsWindow(g_hwndBtn)) KillTimer(g_hwndBtn, kAnimTimerId);
     g_animActive = false;
     g_animPhase = BtnAnimPhase::None;
-    g_btnRestOpen = true;
+    if (g_animToLock) {
+      /* 滑回结束：停在锁定样子，不淡出 */
+      g_animToLock = false;
+      g_btnRestOpen = false;
+    } else {
+      g_btnRestOpen = true;
+    }
     PresentUnlockButton();
     return;
   }
@@ -1321,7 +1330,20 @@ static void AdvanceUnlockAnimation() {
 
 static void StartUnlockAnimation() {
   if (!g_hwndBtn || !IsWindow(g_hwndBtn)) return;
+  g_animToLock = false;
   g_btnRestOpen = false;
+  g_animActive = true;
+  g_animPhase = BtnAnimPhase::Move;
+  g_animPhaseStart = GetTickCount();
+  SetTimer(g_hwndBtn, kAnimTimerId, 16, nullptr);
+  PresentUnlockButton();
+}
+
+static void StartRelockAnimation() {
+  /* 从当前打开位置向左滑回。先清掉停在打开，否则画面会一直按打开画。 */
+  if (!g_hwndBtn || !IsWindow(g_hwndBtn)) return;
+  g_btnRestOpen = false;
+  g_animToLock = true;
   g_animActive = true;
   g_animPhase = BtnAnimPhase::Move;
   g_animPhaseStart = GetTickCount();
@@ -1335,6 +1357,7 @@ static void StopUnlockAnimation(bool destroyButton) {
   }
   g_animActive = false;
   g_animPhase = BtnAnimPhase::None;
+  g_animToLock = false;
   if (destroyButton) {
     g_btnRestOpen = false;
     if (g_hwndBtn && IsWindow(g_hwndBtn)) DestroyWindow(g_hwndBtn);
@@ -1348,6 +1371,7 @@ static void SnapButtonToOpenRest() {
     KillTimer(g_hwndBtn, kAnimTimerId);
     g_animActive = false;
     g_animPhase = BtnAnimPhase::None;
+    g_animToLock = false;
   }
   g_btnRestOpen = true;
   PresentUnlockButton();
@@ -1469,6 +1493,7 @@ static LRESULT CALLBACK UnlockBtnProc(HWND hwnd, UINT msg, WPARAM wParam,
         KillTimer(hwnd, kAnimTimerId);
         g_animActive = false;
         g_animPhase = BtnAnimPhase::None;
+        g_animToLock = false;
       }
       return 0;
     default:
@@ -1513,6 +1538,7 @@ static void ShowUnlockButton() {
   }
   g_animActive = false;
   g_animPhase = BtnAnimPhase::None;
+  g_animToLock = false;
 
   if (g_hwndBtn && IsWindow(g_hwndBtn)) {
     UINT dpi = GetDpiForHwnd(g_hwndBtn);
@@ -1588,7 +1614,7 @@ static void DoUnlock(bool animateFromButton = false, bool forceHideButton = fals
 static const wchar_t kKeepMarkerNote[] =
     L"\n\n触摸板可能仍处于关闭状态。恢复标记已保留，下次启动本程序会再试自愈。";
 
-static bool DoLock() {
+static bool DoLock(bool slideBackFromKnob = false) {
   if (g_locked) return true;
 
   if (!g_kbHook && !InstallKeyboardHook()) {
@@ -1630,7 +1656,13 @@ static bool DoLock() {
       return false;
     }
     g_locked = true;
-    ShowUnlockButton();
+    /* 圆钮重新锁定：已有开关从打开位置滑回，不要直接画成左边锁定样子。
+       托盘锁定仍走原来的显示，直接变成锁定样子。 */
+    if (slideBackFromKnob && g_hwndBtn && IsWindow(g_hwndBtn)) {
+      StartRelockAnimation();
+    } else {
+      ShowUnlockButton();
+    }
     UpdateTrayTip();
     return true;
   }
@@ -1661,7 +1693,13 @@ static bool DoLock() {
       return false;
     }
     g_locked = true;
-    ShowUnlockButton();
+    /* 圆钮重新锁定：已有开关从打开位置滑回，不要直接画成左边锁定样子。
+       托盘锁定仍走原来的显示，直接变成锁定样子。 */
+    if (slideBackFromKnob && g_hwndBtn && IsWindow(g_hwndBtn)) {
+      StartRelockAnimation();
+    } else {
+      ShowUnlockButton();
+    }
     UpdateTrayTip();
     return true;
   }
@@ -1767,7 +1805,13 @@ static bool DoLock() {
   }
 
   g_locked = true;
-  ShowUnlockButton();
+  /* 圆钮重新锁定：已有开关从打开位置滑回，不要直接画成左边锁定样子。
+     托盘锁定仍走原来的显示，直接变成锁定样子。 */
+  if (slideBackFromKnob && g_hwndBtn && IsWindow(g_hwndBtn)) {
+    StartRelockAnimation();
+  } else {
+    ShowUnlockButton();
+  }
   UpdateTrayTip();
   return true;
 }
@@ -1947,7 +1991,14 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam,
       return 0;
 
     case WMAPP_UNLOCK:
-      DoUnlock(wParam != 0);
+      /* 点圆钮且没有移动。已经停在打开并且已解锁：改为重新锁定。
+         锁定时仍发原来的解锁。 */
+      if (wParam != 0 && !g_locked && g_btnRestOpen && g_hwndBtn &&
+          IsWindow(g_hwndBtn)) {
+        DoLock(true);
+      } else {
+        DoUnlock(wParam != 0);
+      }
       return 0;
 
     case WM_COMMAND:
@@ -2047,7 +2098,8 @@ static bool SaveBitmapPng(Gdiplus::Bitmap* bmp, const wchar_t* path) {
   return bmp->Save(path, &clsid, nullptr) == Gdiplus::Ok;
 }
 
-static void DumpFrameAt(const wchar_t* outDir, const wchar_t* stem, float u, int scale) {
+static void DumpFrameAt(const wchar_t* outDir, const wchar_t* stem, float u, int scale,
+                        bool relockBack = false) {
   using namespace Gdiplus;
   const float dpiScale = (float)scale;
   const int pxW = kBtnDesignW * scale;
@@ -2058,7 +2110,9 @@ static void DumpFrameAt(const wchar_t* outDir, const wchar_t* stem, float u, int
   float t = u;
   if (t < 0.f) t = 0.f;
   if (t > 1.f) t = 1.f;
-  /* dump 用线性进度，便于看中间重叠 */
+  /* dump 用线性进度，便于看中间重叠。
+     滑回帧：u 是已经滑过的比例，外观进度从打开退回锁定。 */
+  if (relockBack) t = 1.f - t;
   float circleCxNorm = startCx + (endCx - startCx) * t;
   float openAmount = t;
   float slideU = t;
@@ -2090,6 +2144,11 @@ static int RunDumpFrames(const wchar_t* outDir) {
   /* 打开态再写一份 rest，确认无淡出通道（alpha 恒为满） */
   DumpFrameAt(outDir, L"open_rest", 1.f, 1);
   DumpFrameAt(outDir, L"open_rest", 1.f, 4);
+  /* 滑回：中间与结束。只影响导出文件，不改变正常使用。 */
+  DumpFrameAt(outDir, L"relock_mid", 0.5f, 1, true);
+  DumpFrameAt(outDir, L"relock_mid", 0.5f, 4, true);
+  DumpFrameAt(outDir, L"relock_end", 1.f, 1, true);
+  DumpFrameAt(outDir, L"relock_end", 1.f, 4, true);
   return 0;
 }
 
